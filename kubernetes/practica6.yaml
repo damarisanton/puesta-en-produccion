@@ -1,0 +1,394 @@
+# =====================================================================
+#  PRÁCTICA 6 - Kubernetes
+#  PostgreSQL + Adminer + Apache + PHP + Fluentd + Elasticsearch + Kibana
+#
+#  Todas las imágenes se descargan del registro local 10.227.87.249:5000
+#  (si usas el de ciberB cambia 249 por 250 en todo el archivo).
+# =====================================================================
+
+# ---------------------------------------------------------------------
+#  SECRETO con los datos sensibles de PostgreSQL
+#  (stringData: Kubernetes lo guarda codificado en base64)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-secret
+type: Opaque
+stringData:
+  POSTGRES_USER: root
+  POSTGRES_PASSWORD: clave1
+  POSTGRES_DB: damaris
+---
+# ---------------------------------------------------------------------
+#  CONFIGMAP con el script SQL que crea la tabla (sustituye al volumen
+#  ./Productos.sql:/docker-entrypoint-initdb.d/Productos.sql)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+data:
+  Productos.sql: |
+    CREATE TABLE Productos(
+      idProducto serial PRIMARY KEY,
+      nombre varchar(100) NOT NULL,
+      descripcion varchar(500) NOT NULL,
+      foto varchar(100) NOT NULL
+    ) ;
+    INSERT INTO Productos (idProducto, nombre, descripcion, foto) VALUES
+    (1, 'Grand Theft Auto VI', 'Acción en mundo abierto ambientada en el estado de Leonida', 'gta.jpg'),
+    (2, 'The Last of Us', 'Aventura de supervivencia en un mundo postapocalíptico', 'last.jpg'),
+    (3, 'Harry Potter', 'Aventura de magia en el colegio Hogwarts', 'potter.jpg');
+---
+# ---------------------------------------------------------------------
+#  VOLUMEN PERSISTENTE (PV) y RECLAMACIÓN (PVC) para los datos de PostgreSQL
+#  Los datos se guardan en /data/postgres del nodo que tenga la etiqueta
+#  almacenamiento=postgres  (kubectl label node node01 almacenamiento=postgres)
+# ---------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: postgres-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: manual
+  hostPath:
+    path: /data/postgres
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+spec:
+  storageClassName: manual
+  volumeName: postgres-pv
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+# =====================================================================
+#  1. POSTGRESQL
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        almacenamiento: postgres
+      containers:
+        - name: postgres
+          image: 10.227.87.249:5000/damaris/postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: postgres-secret
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              memory: 128Mi
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+            - name: postgres-init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: postgres-data
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+        - name: postgres-init
+          configMap:
+            name: postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+# =====================================================================
+#  2. ADMINER (acceso externo: NodePort 30091)
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adminer
+  labels:
+    app: adminer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: adminer
+  template:
+    metadata:
+      labels:
+        app: adminer
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: adminer
+          image: 10.227.87.249:5000/damaris/adminer:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: ADMINER_DEFAULT_SERVER
+              value: postgres
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adminer
+spec:
+  type: NodePort
+  selector:
+    app: adminer
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30091
+---
+# =====================================================================
+#  4. PHP-FPM (sin acceso público: Service ClusterIP)
+#     La imagen ya lleva dentro el index.php.
+#     Usuario, clave y nombre de la BD salen del Secret.
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: php
+  labels:
+    app: php
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: php
+  template:
+    metadata:
+      labels:
+        app: php
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: php
+          image: 10.227.87.249:5000/damaris/php:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9000
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_DB
+            - name: BBDD_CADENA_CONEXION
+              value: "pgsql:host=postgres;port=5432;dbname=$(POSTGRES_DB)"
+            - name: BBDD_USUARIO
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: BBDD_CLAVE
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_PASSWORD
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: php
+spec:
+  type: ClusterIP
+  selector:
+    app: php
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+# =====================================================================
+#  5. ELASTICSEARCH (heap reducido para nodos de 3 GB de RAM)
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elasticsearch
+  labels:
+    app: elasticsearch
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        app: elasticsearch
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: elasticsearch
+          image: 10.227.87.249:5000/damaris/elasticsearch:8.13.4
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9200
+          env:
+            - name: discovery.type
+              value: single-node
+            - name: xpack.security.enabled
+              value: "false"
+            - name: ES_JAVA_OPTS
+              value: "-Xms384m -Xmx384m"
+          resources:
+            requests:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+spec:
+  type: ClusterIP
+  selector:
+    app: elasticsearch
+  ports:
+    - port: 9200
+      targetPort: 9200
+---
+# =====================================================================
+#  6. KIBANA (acceso externo: NodePort 30601)
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kibana
+  labels:
+    app: kibana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kibana
+  template:
+    metadata:
+      labels:
+        app: kibana
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: kibana
+          image: 10.227.87.249:5000/damaris/kibana:8.13.4
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5601
+          env:
+            - name: ELASTICSEARCH_HOSTS
+              value: http://elasticsearch:9200
+          resources:
+            requests:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kibana
+spec:
+  type: NodePort
+  selector:
+    app: kibana
+  ports:
+    - port: 5601
+      targetPort: 5601
+      nodePort: 30601
+---
+# =====================================================================
+#  3. APACHE (acceso externo: NodePort 30092) + FLUENTD como sidecar
+#
+#  Apache escribe su access.log en un volumen compartido (emptyDir) y el
+#  contenedor fluentd del mismo pod lo lee y lo envía a Elasticsearch.
+#  (equivale a la opción "usar un volumen para guardar los logs")
+# =====================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apache
+  labels:
+    app: apache
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: apache
+  template:
+    metadata:
+      labels:
+        app: apache
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: apache
+          image: 10.227.87.249:5000/damaris/apache:1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - name: logs
+              mountPath: /usr/local/apache2/logs
+        - name: fluentd
+          image: 10.227.87.249:5000/damaris/fluentd:1.0
+          imagePullPolicy: IfNotPresent
+          volumeMounts:
+            - name: logs
+              mountPath: /logs
+              readOnly: true
+      volumes:
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apache
+spec:
+  type: NodePort
+  selector:
+    app: apache
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30092

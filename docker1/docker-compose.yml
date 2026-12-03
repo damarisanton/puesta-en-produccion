@@ -1,0 +1,18 @@
+version: '3'
+services:
+  nginx:
+    build: nginx
+    container_name: balanceador
+    ports:
+      - "8000:80"
+    depends_on:
+      - server1
+      - server2
+
+  server1:
+    build: server1
+    container_name: damaris1
+
+  server2:
+    build: server2
+    container_name: damaris2

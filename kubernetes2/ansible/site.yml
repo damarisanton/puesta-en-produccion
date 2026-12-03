@@ -1,0 +1,283 @@
+---
+# =====================================================================
+#  1. Preparar TODOS los nodos: swap, módulos, containerd, kubeadm...
+# =====================================================================
+- name: Preparar todos los nodos para Kubernetes
+  hosts: k8s
+  become: true
+  gather_facts: false
+
+  pre_tasks:
+    - name: Esperar a que la máquina arranque y acepte SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Recoger información del sistema
+      ansible.builtin.setup:
+
+    - name: Esperar a que termine la configuración inicial de la VM (cloud-init)
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Parar las actualizaciones automáticas (bloquean apt)
+      ansible.builtin.systemd:
+        name: unattended-upgrades
+        state: stopped
+        enabled: false
+
+  tasks:
+    - name: Nombre de máquina igual al del inventario
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Resolución de nombres entre los nodos
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: "\\s{{ item }}$"
+        line: "{{ hostvars[item].ansible_host }} {{ item }}"
+      loop: "{{ groups['k8s'] }}"
+
+    - name: Desactivar swap ahora
+      ansible.builtin.command: swapoff -a
+      when: ansible_swaptotal_mb | int > 0
+
+    - name: Desactivar swap al arrancar
+      ansible.builtin.replace:
+        path: /etc/fstab
+        regexp: '^([^#\n].*\sswap\s.*)$'
+        replace: '# \1'
+
+    - name: Módulos del kernel necesarios
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+
+    - name: Cargar los módulos ahora
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop:
+        - overlay
+        - br_netfilter
+      changed_when: false
+
+    - name: Parámetros de red para Kubernetes
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-k8s.conf
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward                 = 1
+      register: sysctl_conf
+
+    - name: Aplicar los parámetros de red
+      ansible.builtin.command: sysctl --system
+      when: sysctl_conf.changed
+
+    - name: Instalar paquetes básicos y containerd
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - apt-transport-https
+          - conntrack
+          - socat
+          - containerd
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Configurar containerd con SystemdCgroup
+      ansible.builtin.shell: |
+        mkdir -p /etc/containerd
+        grep -qs 'SystemdCgroup = true' /etc/containerd/config.toml || \
+        (containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' > /etc/containerd/config.toml && echo CAMBIADO)
+      args:
+        executable: /bin/bash
+      register: containerd_cfg
+      changed_when: "'CAMBIADO' in containerd_cfg.stdout"
+      notify: Reiniciar containerd
+
+    - name: Containerd arrancado y activo al inicio
+      ansible.builtin.systemd:
+        name: containerd
+        state: started
+        enabled: true
+
+    - name: Aplicar el reinicio de containerd si hizo falta
+      ansible.builtin.meta: flush_handlers
+
+    - name: Carpeta para las claves de apt
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Clave del repositorio de Kubernetes
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/Release.key"
+        dest: /etc/apt/keyrings/kubernetes.asc
+        mode: "0644"
+
+    - name: Repositorio de Kubernetes
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes.asc] https://pkgs.k8s.io/core:/stable:/{{ k8s_version }}/deb/ /"
+        filename: kubernetes
+        state: present
+
+    - name: Instalar kubelet, kubeadm y kubectl
+      ansible.builtin.apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Fijar la versión de los paquetes de Kubernetes
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+    - name: Kubelet activo al inicio
+      ansible.builtin.systemd:
+        name: kubelet
+        enabled: true
+
+  handlers:
+    - name: Reiniciar containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+
+# =====================================================================
+#  2. Crear el cluster en el nodo de control
+# =====================================================================
+- name: Crear el cluster Kubernetes en el nodo de control
+  hosts: master
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Inicializar el cluster con kubeadm
+      ansible.builtin.command: >
+        kubeadm init
+        --apiserver-advertise-address={{ ansible_host }}
+        --pod-network-cidr={{ pod_network_cidr }}
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Carpeta .kube del usuario
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/.kube"
+        state: directory
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: Dejar kubectl configurado para el usuario
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "/home/{{ ansible_user }}/.kube/config"
+        remote_src: true
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0600"
+
+    - name: Instalar la red de pods (flannel)
+      ansible.builtin.command: >
+        kubectl apply -f
+        https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+      register: flannel
+      changed_when: "'created' in flannel.stdout"
+
+    - name: Generar el comando para unir los workers
+      ansible.builtin.command: kubeadm token create --print-join-command
+      register: join_cmd
+      changed_when: false
+
+    - name: Guardar el comando de unión
+      ansible.builtin.set_fact:
+        join_command: "{{ join_cmd.stdout }}"
+
+# =====================================================================
+#  3. Unir los workers al cluster
+# =====================================================================
+- name: Unir los workers al cluster
+  hosts: workers
+  become: true
+
+  tasks:
+    - name: Unirse al cluster con kubeadm join
+      ansible.builtin.command: "{{ hostvars[groups['master'][0]].join_command }}"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+# =====================================================================
+#  4. Desplegar la aplicación
+# =====================================================================
+- name: Desplegar la aplicación web en el cluster
+  hosts: master
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Esperar a que los 3 nodos estén Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready nodes --all --timeout=300s
+      changed_when: false
+
+    - name: Copiar el manifiesto de la aplicación
+      ansible.builtin.template:
+        src: web.yaml.j2
+        dest: "/home/{{ ansible_user }}/web.yaml"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0644"
+
+    - name: Aplicar el manifiesto
+      ansible.builtin.command: "kubectl apply -f /home/{{ ansible_user }}/web.yaml"
+      register: apply_web
+      changed_when: "'created' in apply_web.stdout or 'configured' in apply_web.stdout"
+
+    - name: Esperar a que la aplicación esté disponible
+      ansible.builtin.command: kubectl rollout status deployment/web --timeout=300s
+      changed_when: false
+
+    - name: Estado del cluster
+      ansible.builtin.command: kubectl get nodes,pods,svc -o wide
+      register: estado
+      changed_when: false
+
+    - name: Mostrar el estado
+      ansible.builtin.debug:
+        msg: "{{ estado.stdout_lines }}"
+
+# =====================================================================
+#  5. Comprobar desde el equipo de control que la página muestra el nombre
+# =====================================================================
+- name: Comprobar que la página responde
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: La página muestra el nombre
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[groups['workers'][0]].ansible_host }}:{{ web_nodeport }}/"
+        return_content: true
+      register: web
+      until: web.status == 200 and alumno_nombre in web.content
+      retries: 20
+      delay: 6
+
+    - name: Resultado
+      ansible.builtin.debug:
+        msg: "OK: http://{{ hostvars[groups['master'][0]].ansible_host }}:{{ web_nodeport }} muestra {{ alumno_nombre }}"

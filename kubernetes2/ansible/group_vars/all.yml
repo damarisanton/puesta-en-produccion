@@ -1,0 +1,13 @@
+# Texto que mostrará la página index.html
+alumno_nombre: "Damaris"
+
+# Versión de Kubernetes (repositorio pkgs.k8s.io)
+k8s_version: "v1.31"
+
+# Red de pods (la que espera flannel por defecto)
+pod_network_cidr: "10.244.0.0/16"
+
+# Aplicación web
+web_image: "nginx:1-alpine"
+web_replicas: 2
+web_nodeport: 30080

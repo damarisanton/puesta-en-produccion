@@ -1,0 +1,52 @@
+---
+- hosts: webservers
+  tasks:
+    - name: Crear usuario damaris
+      user:
+        name: damaris
+        state: present
+        shell: /bin/bash
+        create_home: yes
+      become: yes
+
+    - name: Desinstalar apache2
+      apt:
+        pkg: apache2
+        state: absent
+        purge: yes
+        autoremove: yes
+      become: yes
+
+    - name: Instalar nginx
+      apt:
+        pkg: nginx
+        state: latest
+        update_cache: yes
+      become: yes
+
+    - name: Nginx funciona
+      service:
+        name: nginx
+        state: started
+        enabled: yes
+      become: yes
+
+    - name: Comprobar el estado de nginx
+      command: "systemctl is-active nginx"
+      register: command_output
+
+    - debug: msg="El servicio nginx esta {{ command_output.stdout }}"
+
+    - name: Crear directorio /var/www/html/app
+      file:
+        path: /var/www/html/app
+        state: directory
+        mode: 0755
+      become: yes
+
+    - name: Copiar archivo ejemplo.html
+      copy:
+        src: ejemplo.html
+        dest: /var/www/html/app
+        mode: 0644
+      become: yes
